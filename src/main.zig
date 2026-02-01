@@ -13,29 +13,35 @@ pub fn main() !void {
     const gpa = debug_alloc.allocator();
 
     const ops: []const Op = &.{
-        .{
-            .name = "+",
-            .bp = .{ 1.1, 1.0 },
-        },
-        .{
-            .name = "*",
-            .bp = .{ 2.1, 2.0 },
-        },
+        .{ .name = "+", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "-", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "++", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "--", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "*", .bp = .{ 2.1, 2.0 } },
+        .{ .name = "!", .bp = .{ 4.1, 4.0 } },
+        .{ .name = ".", .bp = .{ 100.1, 100.0 } },
     };
 
-    const parser = Parser.init(ops);
+    var parser = Parser.init(ops);
 
-    const input = "hello + another * world + sdkflj";
-    const res = try parser.expr(gpa, input);
+    const f = std.fs.File.stdout();
+    defer f.close();
 
-    const s = switch (res) {
-        .ok => |s| s,
-        .parse_err => |p| {
-            std.debug.print("{f}\n", .{p});
-            return;
-        },
-    };
-    defer s.deinit(gpa);
+    var reader_buf: [4096]u8 = undefined;
+    var reader = f.reader(&reader_buf);
 
-    std.debug.print("{s} => {f}\n", .{ input, s });
+    loop: while (true) {
+        std.debug.print(">> ", .{});
+        const input = try reader.interface.takeDelimiter('\n') orelse continue;
+        const s = parser.expr(gpa, input) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            error.Parse => {
+                std.debug.print("{f}\n", .{parser.parse_error.?});
+                continue :loop;
+            },
+        };
+        defer s.deinit(gpa);
+
+        std.debug.print("{f}\n", .{s});
+    }
 }

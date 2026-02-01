@@ -3,12 +3,14 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 ops: []const Op,
+parse_error: ?ParseError = null,
 
 const Parser = @This();
 
 pub fn init(ops: []const Op) Parser {
     return .{
         .ops = ops,
+        .parse_error = null,
     };
 }
 
@@ -41,30 +43,11 @@ const Token = struct {
     fn eql(a: Token, b: Token) bool {
         return a.kind == b.kind and std.mem.eql(u8, a.text, b.text);
     }
-
-    fn resultError(self: Token, comptime T: type, message: ParseError.Message) Result(T) {
-        return .{
-            .parse_err = .{
-                .at = self.loc,
-                .message = message,
-            },
-        };
-    }
 };
 
 fn match(haystack: []const Op, needle: []const u8) ?Op {
     for (haystack) |item| {
         if (std.mem.eql(u8, item.name, needle)) return item;
-    }
-
-    return null;
-}
-
-fn bindingPower(self: Parser, op: []const u8) ?struct { f32, f32 } {
-    for (self.ops) |ex| {
-        if (std.mem.eql(u8, ex.name, op)) {
-            return ex.bp;
-        }
     }
 
     return null;
@@ -183,33 +166,23 @@ const ParseError = struct {
     }
 };
 
-fn Result(comptime Return: type) type {
-    return union(enum) {
-        parse_err: ParseError,
-        ok: Return,
-    };
-}
+const Error = Allocator.Error || error{Parse};
 
-fn parse(self: Parser, gpa: Allocator, l: *Lexer, min_bp: f32) Allocator.Error!Result(S) {
+fn parse(self: Parser, gpa: Allocator, l: *Lexer, min_bp: f32, err: *ParseError) Error!S {
     const tok = l.next();
     var lhs = switch (tok.kind) {
         .atom => S{ .atom = tok.text },
-        .op, .eof => return tok.resultError(S, .{ .mismatch = .{ .expected = .atom, .got = tok.kind } }),
+        .op, .eof => {
+            err.* = .{
+                .at = tok.loc,
+                .message = .{ .mismatch = .{ .expected = .atom, .got = tok.kind } },
+            };
+            return error.Parse;
+        },
     };
 
-    // If some error occurs, we want to free the unfinished AST. A simple
-    // errdefer doesn't suffice here, as there is a difference between Zig's
-    // builtin-error handling and Result's parse_error.
-    //
-    // The deinit calls here are mutually exclusive, and no double-free will be
-    // encountered.
-    var parse_error = false;
-    errdefer lhs.deinit(gpa);
-    defer {
-        if (parse_error) {
-            lhs.deinit(gpa);
-        }
-    }
+    var keep_lhs = false;
+    defer if (!keep_lhs) lhs.deinit(gpa);
 
     while (true) {
         const peeked = l.peek();
@@ -219,15 +192,12 @@ fn parse(self: Parser, gpa: Allocator, l: *Lexer, min_bp: f32) Allocator.Error!R
             // The lexer defaults to producing atoms when no corresponding
             // operation was found.
             .atom => {
-                parse_error = true;
-                return peeked.resultError(S, .{ .unknown_op = peeked });
+                err.* = .{ .at = peeked.loc, .message = .{ .unknown_op = peeked } };
+                return error.Parse;
             },
         };
 
-        const l_bp, const r_bp = self.bindingPower(op) orelse {
-            parse_error = true;
-            return peeked.resultError(S, .{ .unknown_op = peeked });
-        };
+        const l_bp, const r_bp = self.infix(op) orelse unreachable;
 
         if (l_bp < min_bp) {
             break;
@@ -235,30 +205,52 @@ fn parse(self: Parser, gpa: Allocator, l: *Lexer, min_bp: f32) Allocator.Error!R
 
         l.consume();
 
-        const rhs = rhs: {
-            const res = try self.parse(gpa, l, r_bp);
-            switch (res) {
-                .ok => |s| break :rhs s,
-                .parse_err => |p| {
-                    parse_error = true;
-                    return Result(S){ .parse_err = p };
-                },
-            }
-        };
+        const rhs = try self.parse(gpa, l, r_bp, err);
 
-        const args = try gpa.alloc(S, 2);
+        const args = gpa.alloc(S, 2) catch |e| {
+            rhs.deinit(gpa);
+            return e;
+        };
         args[0] = lhs;
         args[1] = rhs;
         lhs = S{ .cons = .{ op, args } };
     }
 
-    return Result(S){ .ok = lhs };
+    keep_lhs = true;
+    return lhs;
 }
 
-pub fn expr(self: Parser, gpa: Allocator, input: []const u8) Allocator.Error!Result(S) {
+fn infix(self: Parser, op: []const u8) ?struct { f32, f32 } {
+    for (self.ops) |ex| {
+        if (std.mem.eql(u8, ex.name, op)) {
+            return ex.bp;
+        }
+    }
+
+    return null;
+}
+
+pub fn expr(self: *Parser, gpa: Allocator, input: []const u8) Error!S {
     var l = try Lexer.init(gpa, input, self.ops);
     defer l.deinit(gpa);
-    return try self.parse(gpa, &l, 0.0);
+
+    var err: ParseError = undefined;
+    const parsed = self.parse(gpa, &l, 0.0, &err) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Parse => {
+            self.parse_error = err;
+            return error.Parse;
+        },
+    };
+
+    self.parse_error = null;
+    return parsed;
+}
+
+fn expectS(gpa: Allocator, s: S, exp: []const u8) error{OutOfMemory, TestExpectedEqual}!void {
+    const fmt = try std.fmt.allocPrint(gpa, "{f}", .{s});
+    defer gpa.free(fmt);
+    try std.testing.expectEqualStrings(fmt, exp);
 }
 
 test "expr" {
@@ -268,54 +260,22 @@ test "expr" {
 
     const ops: []const Op = &.{
         .{ .name = "+", .bp = .{ 1.1, 1.0 } },
-    };
-    const input = "hello + world";
-    const parser = init(ops);
-    const res = try parser.expr(gpa, input);
-    const s = switch (res) {
-        .ok => |s| s,
-        .parse_err => |e| {
-            std.log.err("error: {f}\n", .{e});
-            return;
-        },
-    };
-
-    defer s.deinit(gpa);
-
-    const got = try std.fmt.allocPrint(gpa, "{f}", .{s});
-    defer gpa.free(got);
-
-    const expected = "(+ hello world)";
-    try std.testing.expectEqualStrings(expected, got);
-}
-
-test "advanced expr" {
-    var debug_alloc = std.heap.DebugAllocator(.{}).init;
-    defer _ = debug_alloc.deinit();
-    const gpa = debug_alloc.allocator();
-
-    const ops: []const Op = &.{
-        .{ .name = "+", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "-", .bp = .{ 1.1, 1.0 } },
+        .{ .name = "++", .bp = .{ 1.1, 1.0 } },
         .{ .name = "*", .bp = .{ 2.1, 2.0 } },
-        .{ .name = "out", .bp = .{ 3.0, 3.1 } },
+        .{ .name = "!", .bp = .{ 3.1, 3.0 } },
+        .{ .name = ".", .bp = .{ 10.1, 10.0 } },
     };
-    const input = "hello + world out what?? * omg";
-    const parser = init(ops);
-    const res = try parser.expr(gpa, input);
-    const s = switch (res) {
-        .ok => |s| s,
-        .parse_err => |e| {
-            std.log.err("error: {f}\n", .{e});
-            return;
-        },
-    };
-    defer s.deinit(gpa);
 
-    const got = try std.fmt.allocPrint(gpa, "{f}", .{s});
-    defer gpa.free(got);
+    var parser = Parser.init(ops);
 
-    const expected = "(+ hello (* (out world what??) omg))";
-    try std.testing.expectEqualStrings(expected, got);
+    var s = try parser.expr(gpa, "hello + world");
+    try expectS(gpa, s, "(+ hello world)");
+    s.deinit(gpa);
+
+    s = try parser.expr(gpa, "what + is * up ++ meine ! freunde");
+    try expectS(gpa, s, "(+ what (++ (* is up) (! meine freunde)))");
+    s.deinit(gpa);
 }
 
 test "eof" {
@@ -329,19 +289,22 @@ test "eof" {
         .{ .name = "out", .bp = .{ 3.0, 3.1 } },
     };
     const input = "";
-    const parser = init(ops);
-    const res = try parser.expr(gpa, input);
-    switch (res) {
-        .ok => return error.TestExpectedEqual,
-        .parse_err => |p| {
+    var parser = init(ops);
+    const res = parser.expr(gpa, input) catch |err| switch (err) {
+        error.Parse => {
+            const p = parser.parse_error.?;
             const got = try std.fmt.allocPrint(gpa, "{f}", .{p});
             defer gpa.free(got);
 
             // TODO: Location
             const exp = "0:0: error: unexpected token: expected '.atom', got '.eof'";
             try std.testing.expectEqualStrings(exp, got);
+            return;
         },
-    }
+        else => return err,
+    };
+    _ = res;
+    return error.TestExpectedEqual;
 }
 
 test "mismatch" {
@@ -355,19 +318,22 @@ test "mismatch" {
         .{ .name = "out", .bp = .{ 3.0, 3.1 } },
     };
     const input = "hello + * world oops + omg";
-    const parser = init(ops);
-    const res = try parser.expr(gpa, input);
-    switch (res) {
-        .ok => return error.TestExpectedEqual,
-        .parse_err => |p| {
+    var parser = init(ops);
+    const res = parser.expr(gpa, input) catch |err| switch (err) {
+        error.Parse => {
+            const p = parser.parse_error.?;
             const got = try std.fmt.allocPrint(gpa, "{f}", .{p});
             defer gpa.free(got);
 
             // TODO: Location
             const exp = "0:0: error: unexpected token: expected '.atom', got '.op'";
             try std.testing.expectEqualStrings(exp, got);
+            return;
         },
-    }
+        else => return err,
+    };
+    _ = res;
+    return error.TestExpectedEqual;
 }
 
 test "unknown op" {
@@ -381,19 +347,22 @@ test "unknown op" {
         .{ .name = "out", .bp = .{ 3.0, 3.1 } },
     };
     const input = "hello oops world + omg";
-    const parser = init(ops);
-    const res = try parser.expr(gpa, input);
-    switch (res) {
-        .ok => return error.TestExpectedEqual,
-        .parse_err => |p| {
+    var parser = init(ops);
+    const res = parser.expr(gpa, input) catch |err| switch (err) {
+        error.Parse => {
+            const p = parser.parse_error.?;
             const got = try std.fmt.allocPrint(gpa, "{f}", .{p});
             defer gpa.free(got);
 
             // TODO: Location
             const exp = "0:0: error: unknown operator: 'oops'";
             try std.testing.expectEqualStrings(exp, got);
+            return;
         },
-    }
+        else => return err,
+    };
+    _ = res;
+    return error.TestExpectedEqual;
 }
 
 test "lexer" {
